@@ -8,7 +8,7 @@ import yaml
 import zmq
 import logging
 from datetime import datetime
-from PySide6.QtCore import Signal, Slot, Qt, QObject, QThread
+from PySide6.QtCore import Signal, Slot, Qt, QObject, QThread, QTimer
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import QMainWindow, QApplication, QVBoxLayout, QMessageBox, QFileDialog, QTextEdit
 from rcui import Ui_MainWindow
@@ -216,6 +216,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         return reply
 
+    def _release_run(self, run_number):
+        """Boot failed: ask daqmon_server to release the run number."""
+        resp = self.send_monitor_cmd(
+            {"cmd": "BOOT_FAILED", "run_num": run_number})
+        if resp.get("released"):
+            log.info("Run number %06d released for reuse.", run_number)
+        else:
+            log.warning("Run number %06d was not released.", run_number)
+
     def load_config(self):
         result = QFileDialog.getOpenFileName(
             self, 'Load Configuration File', onlconsts.kDEFAULTCONFIGDIR,
@@ -330,6 +339,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 if result.returncode != 0:
                     err = result.stderr.decode().strip()
                     log.error("SCP failed: %s", err)
+                    self._release_run(run_number)
                     return self.msgbox_error(f"Failed to copy config to DAQ server:\n{err}")
                 log.info("Config SCP copied to %s", target_config)
             else:
@@ -357,6 +367,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         except Exception as e:
             log.error("Failed to load or merge YAML config: %s",
                       e, exc_info=True)
+            self._release_run(run_number)
             return self.msgbox_error('Failed to load or merge YAML config:\n%s' % e)
 
         fformat = '-b' if getattr(onlconsts,
@@ -401,6 +412,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 success, output = onlutils.run_ssh_cmd(cmd, daq[3])
                 if not success:
                     log.error("Execution failed on %s: %s", daq[3], output)
+                    self._release_run(run_number)
                     self.set_runstate(onlconsts.kDOWN)
                     return self.msgbox_error(
                         f"Boot failed on {daq[3]}:\n{output}")
@@ -414,6 +426,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         success, output = onlutils.run_ssh_cmd(cmd, tcb[3])
         if not success:
             log.error("TCB Execution failed on %s: %s", tcb[3], output)
+            self._release_run(run_number)
             self.set_runstate(onlconsts.kDOWN)
             return self.msgbox_error(
                 f"TCB boot failed on {tcb[3]}:\n{output}")
@@ -536,39 +549,39 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.ConfigFileLabel.setText(
                     '<font color="blue"><b>%s</b></font> loaded' % configfile)
                 self.OnThisRC = True
+                # Do not ask the shift again for a run that is already tagged
+                self._is_asking_goodrun = resp.get("onlbit") is not None
                 log.info(
                     "Synced latest run details from monitor: RunNum %06d", self.RunNumber)
 
-        if onlutils.check_state(self.RunState, onlconsts.kRUNENDED):
-            if not self._is_asking_goodrun:
-                self._is_asking_goodrun = True
-
-                onlbit = 0
-                msg = 'Tag run %06d as GOODRUN?' % self.RunNumber
-                reply = self.msgbox_question(msg)
-                if reply.clickedButton() is reply.button(QMessageBox.Yes):
-                    onlbit = 1
-                    log.info("Run %06d tagged as GOODRUN.", self.RunNumber)
-                else:
-                    log.info("Run %06d NOT tagged as GOODRUN.", self.RunNumber)
-
-                stime_str = datetime.fromtimestamp(self.StartTime).strftime(
-                    "%Y-%m-%d %H:%M:%S") if self.StartTime else ""
-                etime_str = datetime.fromtimestamp(int(self.EndTime)).strftime(
-                    "%Y-%m-%d %H:%M:%S") if self.EndTime else ""
-
-                req = {
-                    "cmd": "TAG_GOODRUN",
-                    "run_num": self.RunNumber,
-                    "onlbit": onlbit,
-                    "stime_str": stime_str,
-                    "etime_str": etime_str,
-                    "final_stats": self.RunStats,
-                    "subrun_number": self.SubRunNumber,
-                }
-                self.send_monitor_cmd(req)
+        # kRUNENDED can be shorter than the 1 Hz monitor publish interval, so
+        # the GOODRUN question is also asked when kPROCENDED is seen first.
+        # Error runs are marked by daqmon_server, so the shift is not asked.
+        if ((onlutils.check_state(self.RunState, onlconsts.kRUNENDED) or
+                onlutils.check_state(self.RunState, onlconsts.kPROCENDED))
+                and not onlutils.check_error(self.RunState)
+                and not self._is_asking_goodrun):
+            self._is_asking_goodrun = True
+            # Ask outside this slot so the modal dialog does not run nested
+            # inside stats handling; the run number is fixed now.
+            run_number = self.RunNumber
+            QTimer.singleShot(0, lambda: self.ask_goodrun(run_number))
 
         self.update_run_stats_display()
+
+    def ask_goodrun(self, run_number):
+        """Ask the shift for the GOODRUN decision; only onlbit goes to the DB."""
+        onlbit = 0
+        msg = 'Tag run %06d as GOODRUN?' % run_number
+        reply = self.msgbox_question(msg)
+        if reply.clickedButton() is reply.button(QMessageBox.Yes):
+            onlbit = 1
+            log.info("Run %06d tagged as GOODRUN.", run_number)
+        else:
+            log.info("Run %06d NOT tagged as GOODRUN.", run_number)
+
+        self.send_monitor_cmd(
+            {"cmd": "TAG_GOODRUN", "run_num": run_number, "onlbit": onlbit})
 
     def update_run_stats_display(self):
         """Update the RunStats text display. Called from on_stats_received."""

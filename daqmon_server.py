@@ -8,6 +8,7 @@ import zmq
 import signal
 import argparse
 import logging
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 import onlutils
@@ -33,6 +34,57 @@ def _setup_logging(log_file, debug=False, daemon=False):
 
 
 log = logging.getLogger("DAQMON")
+
+# runcatalog.onlbit: 1 = GOODRUN, 0 = not good (both decided by the shift
+# via RC's TAG_GOODRUN), -1 = run ended in error (set by this server).
+kONLBIT_ERROR = -1
+
+# Module name tags -> (nevent, daqtime) columns in runcatalog.
+# Column names follow create_runcatalog_db.py.
+_STATS_COLUMNS = (
+    (('AMORE', 'AADC'), 'namoreadc', 'tamoreadc'),
+    (('FADC',), 'nfadc', 'tfadc'),
+    (('SADC',), 'nsadc', 'tsadc'),
+    (('IADC',), 'niadc', 'tiadc'),
+)
+
+
+def _stats_columns(daqname, table_cols):
+    """Return the (nevent, daqtime) columns for a module, or None."""
+    for tags, ncol, tcol in _STATS_COLUMNS:
+        if any(tag in daqname for tag in tags):
+            if ncol in table_cols and tcol in table_cols:
+                return ncol, tcol
+            return None
+    return None
+
+
+def _check_runcatalog(dbfile):
+    """Fail early instead of letting sqlite create an empty catalog file."""
+    if not os.path.isfile(dbfile):
+        print(f"Run catalog not found: {dbfile}\n"
+              f"Create it with create_runcatalog_db.py or fix kRUNCATALOGDBFILE.",
+              file=sys.stderr)
+        return False
+    try:
+        conn = sqlite3.connect(dbfile, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name='runcatalog'").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print(f"Cannot open run catalog {dbfile}: {e}", file=sys.stderr)
+        return False
+    if row is None:
+        print(f"Table 'runcatalog' not found in {dbfile}", file=sys.stderr)
+        return False
+    return True
+
+
+def _format_datime(epoch):
+    return datetime.fromtimestamp(int(epoch)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class DAQMonitorServer:
@@ -84,6 +136,71 @@ class DAQMonitorServer:
         self.monitor_thread = None
         self.reconnect_thread = None
         self._reconnect_event = threading.Event()  # set by NOTIFY_DAQ_STARTED
+        self._unmapped_modules = set()  # modules already warned about
+
+    # ------------------------------------------------------------------
+    # Run catalog updates
+    # ------------------------------------------------------------------
+
+    def _update_runcatalog(self, conn, run_num, fields, stats=None):
+        """UPDATE one runcatalog row on an open connection (caller holds
+        _db_write_lock). fields: {column: value}; stats: {daqname: {'n', 't'}}
+        mapped to the per-DAQ columns that exist in this catalog."""
+        table_cols = {row[1] for row in
+                      conn.execute("PRAGMA table_info(runcatalog)")}
+        sets = dict(fields)
+        for daqname, st in (stats or {}).items():
+            cols = _stats_columns(daqname, table_cols)
+            if cols is None:
+                if daqname not in self._unmapped_modules:
+                    self._unmapped_modules.add(daqname)
+                    log.warning("No runcatalog columns for module %s; "
+                                "its stats are not stored.", daqname)
+                continue
+            sets[cols[0]] = st.get('n', 0)
+            sets[cols[1]] = st.get('t', 0.0)
+        if not sets:
+            return
+        q = ("UPDATE runcatalog SET "
+             + ", ".join(f"{c}=?" for c in sets)
+             + " WHERE runnum=?")
+        conn.execute(q, (*sets.values(), run_num))
+        conn.commit()
+
+    def _write_runcatalog(self, run_num, fields, stats=None):
+        """Open the catalog and update one row. Returns True on success."""
+        try:
+            with self._db_write_lock:
+                conn = sqlite3.connect(
+                    onlconsts.kRUNCATALOGDBFILE, timeout=5.0)
+                try:
+                    self._update_runcatalog(conn, run_num, fields, stats)
+                finally:
+                    conn.close()
+            return True
+        except Exception as e:
+            log.error("runcatalog UPDATE for run %s failed: %s",
+                      run_num, e, exc_info=True)
+            return False
+
+    def _resolve_run_number(self):
+        """Current run number: cached by BOOT_RUN, else the latest catalog row
+        (e.g. after this server was restarted in the middle of a run)."""
+        if self._current_run_number != -1:
+            return self._current_run_number
+        try:
+            with self._db_write_lock:
+                conn = sqlite3.connect(
+                    onlconsts.kRUNCATALOGDBFILE, timeout=5.0)
+                try:
+                    row = conn.execute(
+                        "SELECT MAX(runnum) FROM runcatalog").fetchone()
+                finally:
+                    conn.close()
+        except Exception as e:
+            log.error("Failed to read latest run number: %s", e)
+            return -1
+        return row[0] if row and row[0] is not None else -1
 
     # ------------------------------------------------------------------
     # DAQ server connection
@@ -265,6 +382,36 @@ class DAQMonitorServer:
         tcb_sock = None
         run_ending = False  # set when kPROCENDED or kERROR detected
         last_db_update_time = 0.0
+        # Run numbers whose stime / etime / error mark are already in runcatalog
+        stime_written_run = -1
+        etime_written_run = -1
+        error_written_run = -1
+        started_run = -1  # run seen in kRUNNING by this thread
+
+        def _write_run_end(run_num, end_epoch, subrun, error):
+            """Write etime and final stats once per run; onlbit=-1 on error."""
+            nonlocal etime_written_run, error_written_run
+            fields = {}
+            stats = None
+            if etime_written_run != run_num:
+                fields['etime'] = _format_datime(end_epoch)
+                if subrun is not None:
+                    fields['subrun_number'] = subrun
+                # Final stats only if this thread polled this run
+                if last_run_number == run_num:
+                    stats = {k: dict(v) for k, v in run_stats.items()}
+            if error and error_written_run != run_num:
+                fields['onlbit'] = kONLBIT_ERROR
+            if not fields or not self._write_runcatalog(run_num, fields, stats):
+                return
+            if 'etime' in fields:
+                etime_written_run = run_num
+                log.info("Run %d: etime=%s written to runcatalog.",
+                         run_num, fields['etime'])
+            if 'onlbit' in fields:
+                error_written_run = run_num
+                log.warning("Run %d: marked as error run (onlbit=%d).",
+                            run_num, kONLBIT_ERROR)
 
         def _close_all_sockets():
             nonlocal tcb_sock
@@ -306,11 +453,31 @@ class DAQMonitorServer:
                 reply = onlutils.send_daq_cmd(
                     tcb_sock, onlconsts.kQUERYDAQSTATUS)
 
+                if reply is None and not run_ending:
+                    # Confirm with a fresh socket before declaring the TCB
+                    # gone, so one slow reply does not end the run record.
+                    try:
+                        tcb_sock.close()
+                    except Exception:
+                        pass
+                    tcb_sock = onlutils.get_connection(
+                        onlconsts.kDAQSERVER_ADDR)
+                    reply = onlutils.send_daq_cmd(
+                        tcb_sock, onlconsts.kQUERYDAQSTATUS, timeout_ms=2000)
+                    if reply is not None:
+                        log.warning("TCB status query timed out; reconnected.")
+
                 if reply is None:
                     if run_ending:
                         log.info("TCB shut down as expected after run end.")
                     else:
                         log.warning("Unexpected TCB disconnect.")
+                        # TCB gone while running (e.g. forced exit): TCB gives
+                        # no end_time, so record the run as an error run.
+                        if (started_run != -1
+                                and etime_written_run != started_run):
+                            _write_run_end(started_run, current_time,
+                                           None, error=True)
                     try:
                         tcb_sock.close()
                     except Exception:
@@ -422,7 +589,18 @@ class DAQMonitorServer:
 
                         last_run_number = current_run_number
 
-                    # TCB → run info (start/end time, subrun number)
+                    if onlutils.check_state(run_state, onlconsts.kRUNNING):
+                        started_run = current_run_number
+
+                # TCB → run info (start/end time, subrun number).
+                # Also queried in kPROCENDED so end_time is caught even when
+                # the short kRUNENDED window falls between two polls, and in
+                # error states so an error run gets its end record.
+                run_ended = (onlutils.check_state(run_state, onlconsts.kRUNENDED) or
+                             onlutils.check_state(run_state, onlconsts.kPROCENDED))
+                is_error = onlutils.check_error(run_state)
+                info_reply = None
+                if tcb_sock is not None and (is_active or run_ended or is_error):
                     info_reply = onlutils.send_daq_cmd(
                         tcb_sock, onlconsts.kQUERYRUNINFO)
                     if info_reply:
@@ -492,8 +670,6 @@ class DAQMonitorServer:
                 # Module polling — connection check in all states, stats only when active
                 if mon_list:
                     local_stats = {}
-                    set_clauses = []
-                    update_params = []
                     connected_names = set()
 
                     for mon in mon_list:
@@ -543,20 +719,6 @@ class DAQMonitorServer:
 
                                     local_stats[name] = dict(run_stats[name])
 
-                                    if 'AADC' in name:
-                                        set_clauses.extend(
-                                            ["naadc=?", "taadc=?"])
-                                    elif 'FADC' in name:
-                                        set_clauses.extend(
-                                            ["nfadc=?", "tfadc=?"])
-                                    elif 'SADC' in name:
-                                        set_clauses.extend(
-                                            ["nsadc=?", "tsadc=?"])
-                                    elif 'IADC' in name:
-                                        set_clauses.extend(
-                                            ["niadc=?", "tiadc=?"])
-                                    update_params.extend([n, t])
-
                             except Exception as e:
                                 log.error(
                                     "Polling module %s failed: %s", name, e)
@@ -576,30 +738,41 @@ class DAQMonitorServer:
 
                     # DB update — throttled to kSTATSREPORTINTERVAL (only while RUNNING)
                     if (is_active
-                            and set_clauses
+                            and local_stats
                             and onlutils.check_state(run_state, onlconsts.kRUNNING)
                             and current_time - last_db_update_time
                             >= onlconsts.kSTATSREPORTINTERVAL):
                         with self._data_lock:
                             subrun_number = self._shared_data['SubRunNumber']
-                        set_clauses.append("subrun_number=?")
-                        update_params.append(subrun_number)
-                        q = ("UPDATE runcatalog SET "
-                             + ", ".join(set_clauses)
-                             + " WHERE runnum=?")
-                        update_params.append(current_run_number)
-                        try:
-                            with self._db_write_lock:
-                                conn = sqlite3.connect(
-                                    onlconsts.kRUNCATALOGDBFILE, timeout=5.0)
-                                try:
-                                    conn.execute(q, tuple(update_params))
-                                    conn.commit()
-                                finally:
-                                    conn.close()
+                        if self._write_runcatalog(
+                                current_run_number,
+                                {'subrun_number': subrun_number},
+                                local_stats):
                             last_db_update_time = current_time
-                        except Exception as e:
-                            log.error("DB UPDATE failed: %s", e, exc_info=True)
+
+                # Run start/end from TCB → runcatalog, written as soon as TCB
+                # reports them. onlbit is decided by the shift (TAG_GOODRUN),
+                # except for error runs, which are marked here.
+                if info_reply or is_error:
+                    run_num = self._resolve_run_number()
+                    if run_num != -1:
+                        info = info_reply or {}
+                        start_time = info.get("start_time", 0)
+                        end_time = info.get("end_time", 0)
+                        subrun = info.get("subrun_number")
+                        if start_time and stime_written_run != run_num:
+                            stime = _format_datime(start_time)
+                            if self._write_runcatalog(run_num, {'stime': stime}):
+                                stime_written_run = run_num
+                                log.info("Run %d: stime=%s written to runcatalog.",
+                                         run_num, stime)
+                        if is_error:
+                            # TCB sets no end_time when it fails mid-run
+                            _write_run_end(run_num, end_time or current_time,
+                                           subrun, error=True)
+                        elif run_ended and end_time:
+                            _write_run_end(run_num, end_time,
+                                           subrun, error=False)
 
             except Exception as e:
                 log.critical("Monitor loop crashed: %s", e, exc_info=True)
@@ -734,10 +907,15 @@ class DAQMonitorServer:
                         self._current_run_number = run_num
                         self._current_config_file = config
                         with self._data_lock:
-                            self._shared_data['RunNumber'] = run_num
-                            self._shared_data['RunType'] = runtype
-                            self._shared_data['Shift'] = request.get(
-                                "shift", "")
+                            self._shared_data['RunNumber']      = run_num
+                            self._shared_data['RunType']        = runtype
+                            self._shared_data['Shift']          = request.get("shift", "")
+                            self._shared_data['RunStats']       = {}
+                            self._shared_data['ModuleConnected'] = {}
+                            self._shared_data['SubRunNumber']   = 0
+                            self._shared_data['StartTime']      = 0
+                            self._shared_data['EndTime']        = 0
+                            self._shared_data['MonNames']       = []
                         log.info("BOOT_RUN: Run %d  runtype=%s  historical_daqtime=%s",
                                  run_num, runtype,
                                  f"{historical:.0f}s" if historical is not None else "n/a")
@@ -750,37 +928,57 @@ class DAQMonitorServer:
                         result = dict(record) if record else {}
 
                     elif cmd == "TAG_GOODRUN":
+                        # RC only passes the shift's decision; every other
+                        # column is written from TCB/DAQ data by this server.
                         run_num = request.get("run_num")
-                        onlbit = request.get("onlbit")
-                        stime_str = request.get("stime_str")
-                        etime_str = request.get("etime_str")
-                        log.info("TAG_GOODRUN: RunNum %s, goodrun=%s",
-                                 run_num, bool(onlbit))
-
-                        subrun_number = request.get("subrun_number", 0)
-                        q = "UPDATE runcatalog SET stime=?, etime=?, onlbit=?, subrun_number=?"
-                        params = [stime_str, etime_str, onlbit, subrun_number]
-
-                        for daqname, stats in request.get("final_stats", {}).items():
-                            n_val = stats.get('n', 0)
-                            t_val = stats.get('t', 0.0)
-                            if 'AADC' in daqname:
-                                q += ", naadc=?, taadc=?"
-                            elif 'FADC' in daqname:
-                                q += ", nfadc=?, tfadc=?"
-                            elif 'SADC' in daqname:
-                                q += ", nsadc=?, tsadc=?"
-                            elif 'IADC' in daqname:
-                                q += ", niadc=?, tiadc=?"
-                            else:
-                                continue
-                            params.extend([n_val, t_val])
-
-                        q += " WHERE runnum=?"
-                        params.append(run_num)
-                        cursor.execute(q, tuple(params))
+                        onlbit = 1 if request.get("onlbit") == 1 else 0
+                        # An error run keeps the error mark
+                        cursor.execute(
+                            "UPDATE runcatalog SET onlbit=? WHERE runnum=? "
+                            "AND (onlbit IS NULL OR onlbit != ?)",
+                            (onlbit, run_num, kONLBIT_ERROR))
                         conn.commit()
+                        if cursor.rowcount:
+                            log.info("TAG_GOODRUN: RunNum %s, goodrun=%s",
+                                     run_num, bool(onlbit))
+                        else:
+                            log.warning("TAG_GOODRUN: RunNum %s not updated "
+                                        "(no such run or error run).", run_num)
                         result = {"status": "ok"}
+
+                    elif cmd == "BOOT_FAILED":
+                        # RC could not boot the run: release its run number
+                        # so the next BOOT_RUN reuses it. Only the latest row
+                        # that never started and has no error mark is removed.
+                        run_num = request.get("run_num")
+                        cursor.execute("SELECT MAX(runnum) FROM runcatalog")
+                        max_run = cursor.fetchone()[0]
+                        cursor.execute(
+                            "SELECT stime, onlbit FROM runcatalog WHERE runnum=?",
+                            (run_num,))
+                        row = cursor.fetchone()
+                        released = (row is not None
+                                    and run_num == max_run
+                                    and not row['stime']
+                                    and row['onlbit'] is None)
+                        if released:
+                            cursor.execute(
+                                "DELETE FROM runcatalog WHERE runnum=?",
+                                (run_num,))
+                            cursor.execute(
+                                "UPDATE sqlite_sequence SET seq=? "
+                                "WHERE name='runcatalog'", (run_num - 1,))
+                            conn.commit()
+                            if self._current_run_number == run_num:
+                                self._current_run_number = -1
+                                self._current_config_file = ""
+                            log.info("BOOT_FAILED: run %s released for reuse.",
+                                     run_num)
+                        else:
+                            log.warning("BOOT_FAILED: run %s kept "
+                                        "(not latest, started, or tagged).",
+                                        run_num)
+                        result = {"status": "ok", "released": released}
 
                 finally:
                     conn.close()
@@ -892,6 +1090,10 @@ def main():
     # Resolve to absolute paths before daemonize() calls os.chdir("/")
     args.log = os.path.abspath(args.log)
     args.pid = os.path.abspath(args.pid)
+    # The catalog path is used after daemonize() too
+    onlconsts.kRUNCATALOGDBFILE = os.path.abspath(onlconsts.kRUNCATALOGDBFILE)
+    if not _check_runcatalog(onlconsts.kRUNCATALOGDBFILE):
+        sys.exit(1)
 
     # Check for duplicate instance via PID file
     if os.path.exists(args.pid):
@@ -909,6 +1111,7 @@ def main():
         daemonize()
 
     _setup_logging(args.log, debug=args.debug, daemon=args.daemon)
+    log.info("Run catalog: %s", onlconsts.kRUNCATALOGDBFILE)
 
     with open(args.pid, 'w') as f:
         f.write(str(os.getpid()))
