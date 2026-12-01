@@ -27,6 +27,13 @@ kISREMOTEDAQ = False
 # Full path to executedaq.sh on the DAQ server
 kEXECUTEDAQ = '/opt/cupdaq/bin/executedaq.sh'
 
+# Command run at every boot to power cycle the DAQ hardware, after leftover
+# DAQ processes are removed and before the DAQs are started.
+# It runs on kDAQSERVER_IP if kISREMOTEDAQ, otherwise on the RC host, and must
+# exit with 0 on success. Leave empty to skip power cycling.
+# e.g. kPOWERCYCLE_CMD = 'bash /opt/cupdaq/rc/power_cycling.sh'
+kPOWERCYCLE_CMD = ''
+
 # Data output directory on the DAQ server
 kRAWDATA_DIR = '/data'
 

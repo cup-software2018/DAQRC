@@ -8,7 +8,7 @@ import yaml
 import zmq
 import logging
 from datetime import datetime
-from PySide6.QtCore import Signal, Slot, Qt, QObject, QThread, QTimer
+from PySide6.QtCore import Signal, Slot, Qt, QObject, QThread, QTimer, QProcess, QEventLoop
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import QMainWindow, QApplication, QVBoxLayout, QMessageBox, QFileDialog, QTextEdit
 from rcui import Ui_MainWindow
@@ -60,7 +60,31 @@ class MonitorPollerThread(QThread):
             self.sock = None
         self.wait()
 
+class DaqCleanupThread(QThread):
+    """
+    Removes leftover tcb/daq/merger processes on the DAQ hosts after EXIT,
+    so the GUI is not blocked while the processes are given time to exit.
+    """
+    cleanup_done = Signal(list)
+
+    def __init__(self, hosts, grace_s, parent=None):
+        super().__init__(parent)
+        self.hosts = hosts
+        self.grace_s = grace_s
+
+    def run(self):
+        failed = onlutils.cleanup_daq_hosts(self.hosts, self.grace_s)
+        self.cleanup_done.emit(failed)
+
+
 log = onlutils.get_logger("RC", "/tmp/cupdaq_rc.log")
+
+# Seconds the DAQ processes get to exit on their own after kEXIT
+# before they are killed.
+kEXIT_GRACE_S = 15
+
+# Seconds onlconsts.kPOWERCYCLE_CMD may take before the boot is aborted.
+kPOWERCYCLE_TIMEOUT_S = 180
 
 
 def sortfunc(e):
@@ -108,6 +132,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self._is_asking_goodrun = False
 
+        self.DaqHosts = []
+        self._cleanup_thread = None
+        self._booting = False
+
         self.center()
         self.RunTypeConfig.addItems(onlconsts.kRUNTYPELIST)
 
@@ -153,10 +181,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.monitor_poller_thread.start()
 
     def closeEvent(self, event):
+        if self._booting:
+            log.warning("Boot in progress; RC GUI is not closed.")
+            event.ignore()
+            return
+
         log.info("Closing RC GUI and stopping background threads...")
 
         if hasattr(self, 'monitor_poller_thread'):
             self.monitor_poller_thread.stop()
+
+        if self._cleanup_running():
+            log.info("Waiting for DAQ process cleanup to finish...")
+            self._cleanup_thread.wait()
 
         if self.RunSocket:
             self.RunSocket.close()
@@ -225,6 +262,44 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             log.warning("Run number %06d was not released.", run_number)
 
+    def _cleanup_running(self):
+        return self._cleanup_thread is not None and self._cleanup_thread.isRunning()
+
+    def _start_exit_cleanup(self):
+        """After kEXIT, remove DAQ processes that do not exit by themselves."""
+        if self._cleanup_running():
+            return
+
+        hosts = self.DaqHosts
+        if not hosts and self.ConfigFile:
+            try:
+                hosts = onlutils.config_hosts(
+                    onlutils.load_run_config(self.ConfigFile))
+            except Exception as e:
+                log.error("Cannot read DAQ hosts from %s: %s",
+                          self.ConfigFile, e)
+        if not hosts:
+            log.warning("No DAQ host list; leftover processes are not checked "
+                        "until the next boot.")
+            return
+
+        log.info("Checking DAQ processes on %s (killed if still alive after %d s).",
+                 ', '.join(hosts), kEXIT_GRACE_S)
+        self._cleanup_thread = DaqCleanupThread(hosts, kEXIT_GRACE_S)
+        self._cleanup_thread.cleanup_done.connect(self._on_exit_cleanup_done)
+        self.BootButton.setEnabled(False)
+        self._cleanup_thread.start()
+
+    @Slot(list)
+    def _on_exit_cleanup_done(self, failed):
+        self.set_runstate(self.RunState)
+        if failed:
+            self.msgbox_error(
+                'DAQ processes could not be removed on:\n%s\n\n'
+                'They are checked again at the next boot.' % '\n'.join(failed))
+        else:
+            log.info("All DAQ processes have exited.")
+
     def load_config(self):
         result = QFileDialog.getOpenFileName(
             self, 'Load Configuration File', onlconsts.kDEFAULTCONFIGDIR,
@@ -236,8 +311,98 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.ConfigFileLabel.setText(msg)
             log.info("Loaded configuration file: %s", self.ConfigFile)
 
+    def _run_power_cycle(self):
+        """
+        Runs onlconsts.kPOWERCYCLE_CMD (skipped if not set) on the DAQ server,
+        or locally if the DAQ is not remote. The output goes to the log viewer
+        while the GUI keeps running.
+        Returns a tuple: (success: bool, output_lines: list of str)
+        """
+        cmd = getattr(onlconsts, 'kPOWERCYCLE_CMD', '')
+        if not cmd:
+            return True, []
+
+        if getattr(onlconsts, 'kISREMOTEDAQ', True):
+            program = 'ssh'
+            args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                    onlconsts.kDAQSERVER_IP, cmd]
+        else:
+            program = 'bash'
+            args = ['-c', cmd]
+
+        log.info("Power cycling DAQ hardware: %s", cmd)
+
+        output = []
+        timed_out = []
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        loop = QEventLoop()
+
+        def read_lines():
+            while proc.canReadLine():
+                line = bytes(proc.readLine()).decode(errors='replace').rstrip()
+                if line:
+                    output.append(line)
+                    log.info("[power cycle] %s", line)
+
+        def on_timeout():
+            timed_out.append(True)
+            proc.kill()
+
+        proc.readyReadStandardOutput.connect(read_lines)
+        proc.finished.connect(loop.quit)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(on_timeout)
+
+        proc.start(program, args)
+        if not proc.waitForStarted(5000):
+            output.append('Cannot start %s: %s' % (program, proc.errorString()))
+            proc.deleteLater()
+            return False, output
+
+        timer.start(kPOWERCYCLE_TIMEOUT_S * 1000)
+        if proc.state() != QProcess.NotRunning:
+            loop.exec()
+        timer.stop()
+
+        read_lines()
+        rest = bytes(proc.readAll()).decode(errors='replace').strip()
+        if rest:
+            output.append(rest)
+            log.info("[power cycle] %s", rest)
+
+        if timed_out:
+            output.append('Timed out after %d s' % kPOWERCYCLE_TIMEOUT_S)
+            success = False
+        else:
+            success = (proc.exitStatus() == QProcess.NormalExit and
+                       proc.exitCode() == 0)
+            if not success:
+                output.append('Exit code %d' % proc.exitCode())
+
+        proc.deleteLater()
+        timer.deleteLater()
+        return success, output
+
     def boot_run(self):
+        # The power cycle runs a nested event loop, so a second click must not
+        # start another boot while the first one is still running.
+        if self._booting:
+            return
+        self._booting = True
+        try:
+            self._boot_run()
+        finally:
+            self._booting = False
+
+    def _boot_run(self):
         log.info("Initiating BOOT_RUN sequence...")
+
+        # The exit cleanup must not see (and kill) the processes of a new run
+        if self._cleanup_running():
+            return self.msgbox_error(
+                'Previous run cleanup is still in progress. Try again shortly.')
 
         self.Shift = str(self.ShiftConfig.text())
         if not self.Shift:
@@ -297,32 +462,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         daqlist = []
         try:
-            def merge_dicts(base, update):
-                for key, val in update.items():
-                    if key in base:
-                        if isinstance(base[key], dict) and isinstance(val, dict):
-                            merge_dicts(base[key], val)
-                        elif isinstance(base[key], list) and isinstance(val, list):
-                            base[key].extend(val)
-                        else:
-                            base[key] = val
-                    else:
-                        base[key] = val
-                return base
-
-            with open(config_file, 'r', encoding='utf-8') as fp:
-                main_config = yaml.safe_load(fp) or {}
-
-            if 'Include' in main_config and isinstance(main_config['Include'], list):
-                config_dir = os.path.dirname(os.path.abspath(config_file))
-                for inc_file in main_config['Include']:
-                    if not os.path.isabs(inc_file):
-                        inc_file = os.path.join(config_dir, inc_file)
-                    with open(inc_file, 'r', encoding='utf-8') as inc_fp:
-                        inc_data = yaml.safe_load(inc_fp) or {}
-                        merge_dicts(main_config, inc_data)
-                del main_config['Include']
-
+            main_config = onlutils.load_run_config(config_file)
             config_data = main_config
 
             config_out = {k: v for k, v in main_config.items()
@@ -369,6 +509,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                       e, exc_info=True)
             self._release_run(run_number)
             return self.msgbox_error('Failed to load or merge YAML config:\n%s' % e)
+
+        # Processes left over from a previous run would talk to the new run
+        # (e.g. a stale disconnect message to the MERGER), so remove them first.
+        self.DaqHosts = onlutils.config_hosts(config_data)
+        failed = onlutils.cleanup_daq_hosts(self.DaqHosts)
+        if failed:
+            self._release_run(run_number)
+            self.set_runstate(onlconsts.kDOWN)
+            return self.msgbox_error(
+                'Leftover DAQ processes could not be removed on:\n%s'
+                % '\n'.join(failed))
+
+        # Power cycle only after the processes are gone, so no DAQ is using
+        # the hardware when it is switched off.
+        success, output = self._run_power_cycle()
+        if not success:
+            self._release_run(run_number)
+            self.set_runstate(onlconsts.kDOWN)
+            return self.msgbox_error(
+                'Power cycling failed:\n%s' % '\n'.join(output[-10:]))
 
         fformat = '-b' if getattr(onlconsts,
                                   'kOUTPUTFILEFORMAT', 'hdf5') == 'hdf5' else '-a'
@@ -502,6 +662,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if reply is None:
                 self.RunSocket.close()
                 self.RunSocket = None
+
+        self._start_exit_cleanup()
 
     def on_stats_received(self, stats):
         if not stats:
@@ -690,6 +852,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.EndButton.setEnabled(False)
             self.EndButton.setStyleSheet("background-color: red")
             self.ExitButton.setEnabled(True)
+
+        if self._booting:
+            self.BootButton.setEnabled(False)
+            self.BootButton.setStyleSheet("background-color: yellow")
+        elif self._cleanup_running():
+            self.BootButton.setEnabled(False)
 
     def center(self):
         qr = self.frameGeometry()

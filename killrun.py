@@ -1,54 +1,84 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # coding=utf-8
-import sys
+"""
+Removes the tcb/daq/merger processes on the DAQ hosts of a run config.
+Processes get SIGTERM first and SIGKILL if they are still alive after 5 s.
+
+Usage:
+  killrun.py <runnum>          hosts from <kRAWDATA_DIR>/CONFIG/<runnum>.yml
+                               (read on kDAQSERVER_IP if not found here)
+  killrun.py -c <config.yml>   hosts from a run config file (Include merged)
+"""
+import argparse
+import logging
 import os
+import subprocess
+import sys
 import yaml
 import onlconsts
 import onlutils
 
-# Check if run number is provided
-if len(sys.argv) < 2:
-    print("Usage: python kill_daq.py <runnum>")
-    sys.exit(1)
 
-runnum = int(sys.argv[1])
-# Strict use of .yml extension as specified
-config_file = '%s/CONFIG/%06d.yml' % (onlconsts.kRAWDATA_DIR, runnum)
+def read_remote_config(path):
+    """Reads a run config on the DAQ server."""
+    proc = subprocess.run(
+        ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+         onlconsts.kDAQSERVER_IP, 'cat', path],
+        capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or
+                           'exit code %d' % proc.returncode)
+    return yaml.safe_load(proc.stdout) or {}
 
-# Verify file existence
-if not os.path.exists(config_file):
-    print("Error: Configuration file not found -> %s" % config_file)
-    sys.exit(1)
 
-# Base kill command template
-cmd = "kill -9 `ps -ef | grep %s | grep -v grep | awk '{print $2}'`"
+def main():
+    parser = argparse.ArgumentParser(
+        description='Remove the tcb/daq/merger processes of a run.')
+    parser.add_argument('runnum', nargs='?', type=int, help='run number')
+    parser.add_argument('-c', '--config', help='run config file')
+    args = parser.parse_args()
 
-# Parse the YAML configuration
-try:
-    with open(config_file, 'r', encoding='utf-8') as fp:
-        config_data = yaml.safe_load(fp) or {}
-except Exception as e:
-    print("Error: Failed to parse YAML config -> %s" % str(e))
-    sys.exit(1)
+    if (args.runnum is None) == (args.config is None):
+        parser.error('give either <runnum> or -c <config.yml>')
 
-# Extract DAQ nodes from the parsed configuration
-nodes = config_data.get('DAQ', [])
+    try:
+        if args.config:
+            config = onlutils.load_run_config(args.config)
+            source = args.config
+        else:
+            source = '%s/CONFIG/%06d.yml' % (onlconsts.kRAWDATA_DIR, args.runnum)
+            if os.path.exists(source):
+                config = onlutils.load_run_config(source)
+            elif getattr(onlconsts, 'kISREMOTEDAQ', True):
+                config = read_remote_config(source)
+                source = '%s:%s' % (onlconsts.kDAQSERVER_IP, source)
+            else:
+                print("Error: Configuration file not found -> %s" % source)
+                return 1
+    except Exception as e:
+        print("Error: Failed to read config -> %s" % e)
+        return 1
 
-# Dispatch kill commands to each node based on its type
-for item in nodes:
-    name = str(item.get('NAME', '')).upper()
-    ip = str(item.get('IP', ''))
+    hosts = onlutils.config_hosts(config)
+    if not hosts:
+        print("Error: No DAQ hosts in %s" % source)
+        return 1
 
-    if not name or not ip:
-        continue
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
+    onlutils.log.addHandler(handler)
 
-    # Execute remote kill command via SSH
-    if 'TCB' in name:
-        onlutils.run_ssh_cmd(cmd % 'tcb', ip)
-    elif 'MERGER' in name:
-        onlutils.run_ssh_cmd(cmd % 'merger', ip)
-    else:
-        # Default to killing 'daq' for AADC, FADC, SADC, IADC, etc.
-        onlutils.run_ssh_cmd(cmd % 'daq', ip)
+    print("Config: %s" % source)
+    print("Hosts : %s" % ', '.join(hosts))
 
-print("Kill command dispatched successfully for run %06d." % runnum)
+    failed = onlutils.cleanup_daq_hosts(hosts)
+    if failed:
+        print("Processes left or not checked on: %s" % ', '.join(failed))
+        return 1
+
+    print("No tcb/daq/merger process is left on the DAQ hosts.")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

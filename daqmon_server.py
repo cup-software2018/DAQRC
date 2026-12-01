@@ -137,6 +137,7 @@ class DAQMonitorServer:
         self.reconnect_thread = None
         self._reconnect_event = threading.Event()  # set by NOTIFY_DAQ_STARTED
         self._unmapped_modules = set()  # modules already warned about
+        self._missing_columns = set()   # catalog columns already warned about
 
     # ------------------------------------------------------------------
     # Run catalog updates
@@ -148,7 +149,16 @@ class DAQMonitorServer:
         mapped to the per-DAQ columns that exist in this catalog."""
         table_cols = {row[1] for row in
                       conn.execute("PRAGMA table_info(runcatalog)")}
-        sets = dict(fields)
+        # Skip columns an older catalog lacks (e.g. subrun_number) instead of
+        # failing the whole UPDATE
+        sets = {}
+        for col, val in fields.items():
+            if col in table_cols:
+                sets[col] = val
+            elif col not in self._missing_columns:
+                self._missing_columns.add(col)
+                log.warning("runcatalog has no column '%s'; it is not stored. "
+                            "Add it with ALTER TABLE.", col)
         for daqname, st in (stats or {}).items():
             cols = _stats_columns(daqname, table_cols)
             if cols is None:
